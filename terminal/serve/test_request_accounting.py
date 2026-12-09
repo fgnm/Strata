@@ -9,7 +9,7 @@ import urllib.request
 from pathlib import Path
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, EngineDied, Service, add_carry, carry_leg, request_stats, request_timings, serve
+from serve.server import ByteTokenizer, EngineDied, Service, StrataEngine, add_carry, carry_leg, request_stats, request_timings, serve
 from serve.test_server import ThinkingEngine
 
 
@@ -209,6 +209,33 @@ class RequestAccounting(unittest.TestCase):
 class SlotLegAccounting(unittest.TestCase):
     """#1869: a request that decoded in a batch slot and finished on the solo path keeps the slot leg's decode time and
     tokens (the solo DONE alone said 1 token in 18 ms); #1870: prompt_n is what the engine read."""
+
+    def test_slot_keeps_its_last_mtp_drafts(self):
+        """custom: BDONE's drafts=<offered>:<kept> (#5890) is added to the request and kept per slot for /metrics (the slot cards)."""
+        eng = StrataEngine.__new__(StrataEngine)
+        eng.batch = 4
+        eng.slot_live, eng.slot_held, eng.slot_mtp = [None] * 4, [[] for _ in range(4)], [None] * 4
+        eng.last = {"generated": 1, "decode_ms": 10.0, "drafts_accepted": 8, "drafts_offered": 9, "finish": "stop"}
+        eng._apply_bdone("BDONE 2 713 stop 22800.5 drafts=600:412".split())
+        self.assertEqual((eng.last["generated"], eng.last["finish"]), (713, "stop"))
+        self.assertEqual((eng.last["drafts_accepted"], eng.last["drafts_offered"]), (420, 609))
+        view = eng.slots_view()
+        self.assertEqual((view[2]["last_mtp_accepted"], view[2]["last_mtp_offered"]), (412, 600))     # the slot's own, not the admission's
+        self.assertNotIn("last_mtp_offered", view[0])
+        # a BDONE without drafts= (no --batch-mtp, or the pipelined groups) leaves the request's and the slot's as they were
+        eng.last = {"generated": 1, "decode_ms": 0.0, "drafts_accepted": 0, "drafts_offered": 0}
+        eng._apply_bdone("BDONE 2 50 length 900.0".split())
+        self.assertEqual((eng.last["drafts_accepted"], eng.last["drafts_offered"]), (0, 0))
+        self.assertEqual(eng.slots_view()[2]["last_mtp_offered"], 600)
+
+    def test_slot_leg_drafts_carry_to_the_solo_leg(self):
+        """custom: a request that went back to the solo path keeps its slot leg's drafts beside the solo DONE's own."""
+        carry = {}
+        carry_leg(carry, {"generated": 100, "decode_ms": 1500.0, "drafts_accepted": 60, "drafts_offered": 80})
+        total = add_carry(carry, {"generated": 20, "decode_ms": 200.0, "drafts_accepted": 30, "drafts_offered": 40})
+        self.assertEqual((total["drafts_accepted"], total["drafts_offered"]), (90, 120))
+        total = add_carry({}, {"generated": 5, "drafts_accepted": 3, "drafts_offered": 4})   # no slot leg
+        self.assertEqual((total["drafts_accepted"], total["drafts_offered"]), (3, 4))
 
     def test_solo_leg_adds_to_the_slot_leg(self):
         carry = {}

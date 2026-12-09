@@ -373,6 +373,9 @@ def carry_leg(carry: dict, leg: dict) -> None:
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), leg.get(key)
         carry[key] = previous + value if previous is not None and value is not None else None
+    for key in ("drafts_accepted", "drafts_offered"):     # custom: the slot leg's MTP drafts (BDONE drafts=, --batch-mtp)
+        if leg.get(key) is not None:
+            carry[key] = carry.get(key, 0) + int(leg[key])
     carry.setdefault("prompt_ms", float(leg.get("prompt_ms") or 0.0))
     if leg.get("prompt_read") is not None:
         carry.setdefault("prompt_read", int(leg["prompt_read"]))
@@ -385,6 +388,9 @@ def add_carry(carry: dict, last: dict) -> dict:
     for key in ("decode_ms", "generated"):
         previous, value = carry.get(key, 0), last.get(key)
         out[key] = previous + value if previous is not None and value is not None else None
+    for key in ("drafts_accepted", "drafts_offered"):     # custom: the slot leg's drafts on top of the final leg's own
+        if key in carry:
+            out[key] = int(last.get(key) or 0) + carry[key]
     if "prompt_read" in carry:
         out["prompt_read"] = carry["prompt_read"]
     return out

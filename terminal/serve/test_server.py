@@ -2178,6 +2178,29 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
         plain = {"gpu": [0, 1], "vision": {"exe": "v"}}
         self.assertIs(vision_env(plain, env), env)          # no cuda_device: the engine's environment, unchanged
+        # custom: --peer-device puts the encoder on the primary card only (the engine's CUDA_VISIBLE_DEVICES names both)
+        peer = {"gpu": [0, 1], "args": ["--peer-device", "1"], "vision": {"exe": "v"}}
+        penv = child_env(peer)
+        self.assertEqual(penv["CUDA_VISIBLE_DEVICES"], "0,1")
+        self.assertEqual(vision_env(peer, penv)["CUDA_VISIBLE_DEVICES"], "0")
+        self.assertEqual(penv["CUDA_VISIBLE_DEVICES"], "0,1")                       # the engine's own stays as it was
+        own = {**peer, "vision": {"exe": "v", "cuda_device": 1}}
+        self.assertEqual(vision_env(own, penv)["CUDA_VISIBLE_DEVICES"], "1")         # a cuda_device of the config still wins
+
+    def test_chat_template_path(self):
+        """custom: the config's "chat_template" wins; a missing one refuses the start; else the tokenizer's, else serve's."""
+        import tempfile
+        from serve.server import chat_template_path
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            own = d / "own.jinja"
+            own.write_text("x")
+            self.assertEqual(chat_template_path({"chat_template": str(own)}, d), own)
+            with self.assertRaises(SystemExit):
+                chat_template_path({"chat_template": str(d / "missing.jinja")}, d)
+            self.assertEqual(chat_template_path({}, d), ROOT / "serve/chat_template.jinja")
+            (d / "chat_template.jinja").write_text("y")
+            self.assertEqual(chat_template_path({}, d), d / "chat_template.jinja")
 
     def test_hip_ordinal(self):
         """#325: on Windows the HIP ordinal setup resolved wins over the config's "gpu" (an iGPU takes HIP's 0)."""

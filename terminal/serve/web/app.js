@@ -406,8 +406,74 @@ function render(m) {
   modelButton(live);
   if (!modelOp && !localLoad && live.queued > 0) setPill("queued", tr("pill.queued", "{n} queued", {n: live.queued}));
   if (tab === "monitor") renderMonitor(live, hw, st, eng, h, last, m.requests || [], m.totals, m.requests_kept);
+  if (tab === "monitor") renderSlots(live, eng.max_context || 0);
   if (tab === "monitor") renderConvCache(m.conversation_cache);
   if (tab === "about") renderAbout(eng, hw, st);
+}
+
+// custom: "parallel": N in the run config - one card per engine batch slot (live.slots), each with its own context fill
+// (every slot's session is sized for the engine's whole --max-context). Plain English like the rest of the Monitor tab.
+const SLOT_STATE = {idle: ["", "Idle"], reading: ["st-badge--reading", "Reading"], decoding: ["st-badge--generating", "Generating"]};
+const SLOT_ARC = 235.6;                            // the gauges' 270 degree arc on r=50 (the Context fill card's)
+function slotCard() {
+  const el = document.createElement("div");
+  el.className = "pslot";
+  el.innerHTML = `<div class="pslot__head"><span class="pslot__name"></span><span class="st-badge"></span></div>
+    <div class="pslot__body">
+      <div class="pslot__gauge">
+        <svg class="st-gauge" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="st-gauge__track" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
+                  stroke-dasharray="235.6 314.2" transform="rotate(135 60 60)"/>
+          <circle class="st-gauge__fill" cx="60" cy="60" r="50" fill="none" stroke-width="10" stroke-linecap="round"
+                  stroke-dasharray="0 314.2" transform="rotate(135 60 60)"/>
+        </svg>
+        <div class="pslot__pct"></div>
+      </div>
+      <dl class="pslot__facts"></dl>
+    </div>`;
+  return el;
+}
+function renderSlots(live, ctx) {
+  const slots = live.parallel ? live.slots || [] : [];
+  $("pslots-card").hidden = !slots.length;
+  if (!slots.length) return;
+  // with slots on, the conversation cache sits right under them (the layout without them is left as it is)
+  const cc = $("cc-card");
+  if (cc.previousElementSibling !== $("pslots-card")) $("pslots-card").after(cc);
+  const busySlots = slots.filter((s) => s.state !== "idle").length;
+  // live.outside_slots: running but in no slot - the one request alone on the solo path, or one waiting its turn
+  $("pslots-sum").textContent = `${fmt(busySlots)} of ${fmt(slots.length)} in use` +
+    (live.outside_slots ? ` · ${fmt(live.outside_slots)} more running alone or waiting` : "");
+  const grid = $("pslots-grid");
+  while (grid.children.length < slots.length) grid.append(slotCard());   // built once, then updated: the arcs animate
+  while (grid.children.length > slots.length) grid.lastElementChild.remove();
+  slots.forEach((s, k) => {
+    const el = grid.children[k], idle = s.state === "idle";
+    const [cls, text] = SLOT_STATE[s.state] || ["", s.state];
+    const used = idle ? s.held_tokens || 0 : (s.prompt_tokens || 0) + (s.generated || 0);
+    const frac = ctx ? Math.min(1, used / ctx) : 0;
+    el.dataset.state = s.state;
+    el.querySelector(".pslot__name").textContent = `Slot ${s.slot + 1}`;
+    const badge = el.querySelector(".st-badge");
+    badge.className = `st-badge ${cls}`;
+    badge.textContent = text;
+    const fill = el.querySelector(".st-gauge__fill");
+    fill.setAttribute("stroke-dasharray", `${(SLOT_ARC * frac).toFixed(1)} 314.2`);
+    fill.style.opacity = SLOT_ARC * frac >= 3 ? "1" : "0";     // a near-zero arc would draw just its round cap
+    fill.dataset.tone = frac >= 0.8 ? "warn" : "";
+    el.querySelector(".pslot__pct").textContent = `${Math.round(frac * 100)}%`;
+    const context = ctx ? `${kfmt(used)} / ${ctxfmt(ctx)}` : kfmt(used);
+    const rows = idle
+      ? [["Context", context], ["Kept", used ? "for its next turn" : "empty"]]
+      : [["Context", context],
+         ["Prompt", s.state === "reading" && s.prompt_read != null ? `${kfmt(s.prompt_read)} of ${kfmt(s.prompt_tokens)} read` : kfmt(s.prompt_tokens)],
+         ["Output", fmt(s.generated)],
+         ["Speed", s.tok_s != null ? `${fmt(s.tok_s, 1)} tok/s` : "–"],
+         ["Time", s.elapsed_s != null ? `${fmt(s.elapsed_s, 1)} s` : "–"]];
+    // --batch-mtp: the share of its MTP drafts the last request that ended in this slot kept (BDONE drafts=)
+    if (s.last_mtp_offered) rows.push(["Last MTP", `${fmt((100 * s.last_mtp_accepted) / s.last_mtp_offered)}% of ${fmt(s.last_mtp_offered)} drafts`]);
+    el.querySelector(".pslot__facts").innerHTML = rows.map(([k2, v]) => `<dt>${esc(k2)}</dt><dd>${esc(v)}</dd>`).join("");
+  });
 }
 
 // #596: the conversation cache - the prompt's state the engine keeps between requests (always), and the whole
@@ -429,7 +495,10 @@ function renderConvCache(c) {
     $("cc-mem-text").textContent = `${gb(c.bytes)} / ${gb(budget)} GB`;
     $("cc-mem-bar").style.width = pct(c.bytes, budget);
   }
-  $("cc-sum").textContent = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
+  const reuse = c.requests ? `${fmt(c.requests_reused)} of ${fmt(c.requests)} requests reused part of their prompt` : "";
+  // custom: the one-line summary on top (the card can sit right under the parallel slots): what is parked, then the reuse
+  const held = c.enabled ? `${fmt(c.parked)} / ${fmt(c.slots)} parked · ${gb(c.bytes)} / ${gb(c.budget_mib * 1048576)} GB` : "";
+  $("cc-sum").textContent = [held, reuse].filter(Boolean).join(" · ");
   const share = c.prompt_tokens ? ` (${fmt((100 * c.reused_tokens) / c.prompt_tokens)}% of all prompt tokens)` : "";
   const event = c.last_event ? `${c.last_event === "parked" ? "Parked" : "Restored"} ${fmt(c.last_tokens)} tokens, ${since(c.last_at)}` : null;
   facts($("cc-facts"), [
@@ -1029,6 +1098,15 @@ function samplingUntouched(s) {
 }
 let settings = {...DEFAULTS, ...store.get("sampling", {})};
 if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
+// custom: the server's own sampling defaults (the config's "sampling" block over the model card's, through /props) are the ones
+// the drawer shows and Reset loads; what was saved in this browser still wins. Untouched, the page still sends no sampling fields.
+fetch("props", {headers: headers()}).then((r) => r.ok ? r.json() : null).then((p) => {
+  const d = p && p.default_generation_settings && p.default_generation_settings.params;
+  if (!d) return;
+  for (const k of ["temperature", "top_p", "top_k"]) if (typeof d[k] === "number") DEFAULTS[k] = d[k];
+  settings = {...DEFAULTS, ...store.get("sampling", {})};
+  if (samplingUntouched(settings)) settings.temperature = DEFAULTS.temperature;
+}).catch(() => { /* an older server or no engine yet: the built-in defaults stay */ });
 let messages = store.get("chat", []);   // the open chat's messages (chats-ui.js: with the saved-chats list on, also that chat's own)
 let attachments = [];                 // {name, url}
 let busy = null;                      // {controller, msg, cut, cutAfterTool}

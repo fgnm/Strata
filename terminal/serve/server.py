@@ -1138,6 +1138,7 @@ class StrataEngine:
         self.slot_prompt: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        self.slot_mtp: list[tuple[int, int] | None] = [None] * self.batch   # custom /metrics: the last BDONE's drafts (kept, offered)
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -1911,6 +1912,9 @@ class StrataEngine:
                     if colon and offered.isdigit() and accepted.isdigit():
                         self.last["drafts_offered"] = (self.last.get("drafts_offered") or 0) + int(offered)
                         self.last["drafts_accepted"] = (self.last.get("drafts_accepted") or 0) + int(accepted)
+                        slot = int(f[1]) if f[1].isdigit() else -1      # custom: the slot keeps its last request's own drafts for /metrics
+                        if 0 <= slot < len(getattr(self, "slot_mtp", [])):
+                            self.slot_mtp[slot] = (int(accepted), int(offered))
 
     def _raise_if_fatal_gpu(self, line: str) -> None:
         """#4350: the engine's ERR line "fatal GPU error: ..." means it is ending (its GPU context is gone).  The request in flight fails
@@ -2897,18 +2901,23 @@ class StrataEngine:
                                         self.slot_used[b]))
 
     def slots_view(self) -> list[dict]:
-        """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding."""
+        """/metrics: each batch slot - idle (with the tokens it holds for a next turn), reading or decoding; and (custom) the MTP
+        drafts (kept, offered) of the last request that ended in it (--batch-mtp; absent before one has)."""
         now, view = time.time(), []
+        mtp = getattr(self, "slot_mtp", [])
         for b in range(self.batch):
             r = self.slot_live[b]
             if r is None:
-                view.append({"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])})
-                continue
-            ft = r.get("first_token")
-            view.append({"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
-                         "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
-                         "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
-                         "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
+                v = {"slot": b, "state": "idle", "held_tokens": len(self.slot_held[b])}
+            else:
+                ft = r.get("first_token")
+                v = {"slot": b, "state": r["state"], "prompt_tokens": r["prompt_tokens"],
+                     "prompt_read": r.get("prompt_read") if r["state"] == "reading" else None,
+                     "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
+                     "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None}
+            if b < len(mtp) and mtp[b] is not None:
+                v["last_mtp_accepted"], v["last_mtp_offered"] = mtp[b]
+            view.append(v)
         return view
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
@@ -3856,6 +3865,20 @@ class Vision:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def chat_template_path(cfg: dict, tpath: Path) -> Path:
+    """The chat template to render with (custom): the config's "chat_template" (a file path) when set, else the model's own
+    (exported with its tokenizer), else the original model's.  A configured file that is missing refuses the start.  The
+    template also decides the tool-call parser and the dialect (ChatTemplate), so a custom one must keep the model's own."""
+    own = cfg.get("chat_template")
+    if own:
+        own_path = Path(own)
+        if not own_path.is_file():
+            raise SystemExit(f"[strata] config chat_template: {own} is not a file")
+        return own_path
+    tpl = tpath / "chat_template.jinja"
+    return tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -4544,6 +4567,11 @@ def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dic
     otherwise cap the engine as well.  Without either, nothing changes."""
     vision = cfg.get("vision") or {}
     dev = vision.get("cuda_device")
+    if dev is None and "--peer-device" in [str(x) for x in cfg.get("args") or []] and cfg.get("backend") != "hip":
+        # custom: with --peer-device the encoder runs on the primary card alone (it uses no other, and a CUDA context on the
+        # peer takes ~100 MiB of its expert cache)
+        visible = [x.strip() for x in str(env.get("CUDA_VISIBLE_DEVICES", "")).split(",") if x.strip()]
+        dev = visible[0] if visible else (gpu_list(cfg) or [0])[0]
     if dev is None and cfg.get("backend") == "hip":
         dev = vision_card_off_igpu(env, archs)
     own = vision.get("env") or {}
@@ -10245,9 +10273,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
             "Thinking about it.</think>\n\nHello from the mock engine."],
             cycle=getattr(a, "script_cycle", False),
             delay_s=getattr(a, "script_delay", 0.0) or 0.0), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
-    tpl = tpath / "chat_template.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    tpl = chat_template_path(cfg, tpath)               # custom: the config's "chat_template", else the model's own, else the original model's
+    if cfg.get("chat_template"):
+        print(f"[strata] chat template: {tpl}", flush=True)
+    svc = Service(engine, tok, ChatTemplate(tpl),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or (not a.no_fit_max_tokens and cfg.get("fit_max_tokens") is not False))
