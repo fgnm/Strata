@@ -304,6 +304,45 @@ void test_split_lend_partial_reservation() {
     run_percent("0", 2, true, true, true, true, false, false);
 }
 
+// custom, STRATA_PEER_DEDUP: the primary (stage0 here: layer 0) lends its two highest slots, and the --peer-device card's
+// experts (layer 1) come in as `additional_gpu_pairs`.  Without the dedup flag that is #848's shape: the single lend region
+// is off and the copy keeps nothing.  With it the peer's experts stay out of the copy and the lend region stays in it.
+void test_peer_without_dedup_lends_nothing() {
+    Rig rig("peer without dedup");
+    std::string err;
+    require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), 2, 0, 0), err);
+    require(rig.src.resident_bytes() == 0 && rig.src.resident_lent_slots() == 0,
+            "without STRATA_PEER_DEDUP the additional pairs must keep the single lend region off, as before");
+}
+
+void test_peer_dedup_keeps_the_lend_region() {
+    Rig rig("peer dedup lend region");
+    std::string err;
+    rig.src.set_peer_dedup(true);
+    require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), 2, 0, 0), err);
+    require(rig.src.resident_bytes() == 2 * (uint64_t) rig.blob, "the copy is the primary's two lent experts");
+    require(rig.src.resident_lent_slots() == 2, "the copy reports the primary's lend region");
+    for (int64_t e = 0; e < kExperts; ++e) {
+        require(rig.src.has_resident(0, e) == (e >= 2), "the copy holds exactly the primary's lent experts");
+        require(!rig.src.has_resident(1, e), "a peer expert entered the RAM copy");
+    }
+    std::vector<uint8_t> dst(rig.blob);
+    for (int64_t e = 2; e < kExperts; ++e)
+        require(rig.src.copy_blob(0, e, dst.data()) && dst == rig.truth[(size_t) e], "wrong bytes for a lent expert");
+    require(rig.src.file_reads() == 0, "a lent expert was read from the file");
+}
+
+void test_peer_dedup_budget() {
+    Rig rig("peer dedup budget");
+    std::string err;
+    rig.src.set_peer_dedup(true);
+    const uint64_t budget = (uint64_t) rig.blob;   // room for one of the two lent experts
+    require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), 2, 0, budget), err);
+    require(rig.src.resident_bytes() == budget, "the budget did not cap the lend region");
+    require(rig.src.has_resident(0, 3) && !rig.src.has_resident(0, 2), "the region is taken from the highest slot down");
+    for (int64_t e = 0; e < kExperts; ++e) require(!rig.src.has_resident(1, e), "a peer expert entered the RAM copy");
+}
+
 }  // namespace
 
 int main() {
@@ -314,6 +353,9 @@ int main() {
         test_split_lend_region_budget_with_complement();
         test_lend_reserve_percent_rule();
         test_split_lend_partial_reservation();
+        test_peer_without_dedup_lends_nothing();
+        test_peer_dedup_keeps_the_lend_region();
+        test_peer_dedup_budget();
         std::cout << "split_lend_complement_test: PASS\n";
         return 0;
     } catch (const std::exception& error) {

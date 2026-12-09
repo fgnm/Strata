@@ -5014,7 +5014,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (kva_skips_layer(l)) continue;   // no transfer for a layer whose MoE half is skipped
                 for (int32_t e = 0; e < m.g->n_expert; ++e) {
                     if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                    if (m.pp && m.pp->peer && m.pp->peer->has(l, e)) continue;   // multi-GPU: computed on (or read from) the peer
+                    // multi-GPU: computed on (or, with P2P, read from) the peer.  custom (STRATA_PEER_DEDUP's fix): without P2P a layer
+                    // the peer does not compute (pre_peer below: neither MMQ nor the peer's int8 path) cannot read the peer's slot,
+                    // so its experts are streamed like the rest (with the dedup they are in no RAM copy, so from the files)
+                    if (m.pp && m.pp->peer && m.pp->peer->has(l, e) &&
+                        (m.pp->p2p || (mmq_plan().any && mmq_plan().layer[(size_t) l]) ||
+                         (m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr && peer_layer_i8_ok(l))))
+                        continue;
                     int job = -1;
                     const uint8_t* b = nullptr;
                     if (m.src->transient(l, e)) {   // CS-T: copied by the source into the stager's buffer

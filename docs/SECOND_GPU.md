@@ -118,6 +118,24 @@ path it always did (same tokens, same speed).
 With `STRATA_ADAPT_OVERLAP=1` the autonomous window would not wait for the adaptive copies to land (the host loop that waits is not in it), so
 the engine refuses `STRATA_PEER_AUTONOMOUS` then, with one log line, and runs the normal peer path; `STRATA_PEER_AUTONOMOUS_FORCE=1` does not override this one. `--spec` and the usual peer flags are unchanged. Release of a stuck window: the stall watchdog frees the doorbell word
 as it frees the other waits; a killed engine leaves no memory behind (checked with SIGKILL and SIGTERM).
+### The resident RAM mode with a peer (`STRATA_PEER_DEDUP=1`, opt-in, custom)
+
+This section is a local addition of this fork, not upstream. With `--resident-experts` (or the automatic RAM copy) the RAM
+copy holds every expert the primary does not hold, so the peer's experts sit in RAM a second time. `STRATA_PEER_DEDUP=1`
+in the run config's `"env"` leaves them out: the RAM copy holds only what neither card holds, and the primary's lend
+region (the prompt path's borrowed slots) stays in it. A peer swap copies its evicted expert back into RAM in the
+swapped-in one's place, through the exchange buffers after the primary's; both cards' exchanges commit once both cards'
+copies have landed, and the primary picks no swaps while the peer's are in flight. The prompt path does not read the
+peer's experts from RAM: the peer computes their rows (over P2P, or without it through mapped host memory). Without P2P,
+a layer the peer does not compute (neither the MMQ nor the peer's int8 prompt path) reads them from the files. When the
+peer's prompt share does not fit (`--peer-reserve-mib`), the start prints a WARNING, because every prompt would then read
+the peer's experts from the files.
+
+Not measured on this release yet. Measured on 0.1.45 (RTX 3090 Ti + RTX 3060 on PCIe 3.0 x4, IQ3_XXS, 262K context,
+`--kv-resident 32768`, `--peer-reserve-mib 1024`, `STRATA_PF_PEER_STREAM=0`): RAM copy 18.37 GiB, a 28.5K-token prompt
+at 1,892 tok/s against 726 without it (needle found), decode 99-126 tok/s against 86-116. Without it, the 0.2.29 start
+of the same config loaded a RAM copy of about 47 GB.
+
 ## The resident RAM mode with the helper caches
 
 `--resident-experts` (the low-RAM mode) works with the helper caches. The experts a helper holds are left out of the RAM copy,

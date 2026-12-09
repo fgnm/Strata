@@ -4212,7 +4212,9 @@ bool FileExpertSource::pin_cache_complement(
         // GiB) from the GGUF (a fresh 17K-token prompt 24 GB).  As the unbudgeted path does, take the lend region's
         // experts from the last slot down (the order the borrowing takes them) while they fit in what the budget has
         // left; the ones past it keep the file fallback, and `rank` keeps its precedence (the hottest experts first).
-        if (lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty()) {
+        // custom, STRATA_PEER_DEDUP (set_peer_dedup): the additional pairs are a peer's, which lends nothing, so the
+        // primary's lend region keeps its experts here too
+        if (lend_from_slot >= 0 && lend_from_slot < n_slots && (additional_gpu_pairs.empty() || peer_dedup_)) {
             budget_lendable = n_slots - lend_from_slot;
             std::vector<size_t> order;   // the pairs in the lend region, highest slot first
             for (size_t i = 0; i < primary_gpu_pairs.size(); ++i)
@@ -4239,7 +4241,10 @@ bool FileExpertSource::pin_cache_complement(
         lend_from_slot = -1;
     }
 
-    const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots && additional_gpu_pairs.empty();
+    // custom, STRATA_PEER_DEDUP (set_peer_dedup): the additional pairs are a peer's, which lends nothing, so the
+    // primary's lend region stays - the plan below leaves the additional pairs out of it as well
+    const bool lend = lend_from_slot >= 0 && lend_from_slot < n_slots &&
+                      (additional_gpu_pairs.empty() || peer_dedup_);
     uint64_t budget = std::numeric_limits<uint64_t>::max();
     if (bytes > 0 || lend) {
         // #403: with a budget, the reading it was sized from - a second reading a few MB lower (the engine's own
@@ -4885,7 +4890,10 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
     const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
     void* p = nullptr;
-    if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
+    // custom, STRATA_PEER_DEDUP: portable, because the peer copies its evicted experts in here (without it: as before)
+    const unsigned portable = peer_dedup_ && peer_portable() ? cudaHostAllocPortable : 0u;
+    if (cudaHostAlloc(&p, total, (eligible ? cudaHostAllocMapped : cudaHostAllocDefault) | portable) == cudaSuccess &&
+        p != nullptr) {
         xstage_pinned_ = true;
     } else {
         (void) cudaGetLastError();

@@ -647,6 +647,38 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         *gate_last_ = -1;
     }
     On on(device_);
+    // custom, STRATA_PEER_DEDUP: `out` is in no RAM copy, so before its slot is overwritten it goes into an exchange buffer;
+    // the RAM copy's commit_exchanges (once these copies and the primary's have landed) moves it into `in`'s place.  A swap
+    // past the buffers waits for a later round.  The marks of the overlap gate are set by the copy loop below, from the
+    // swaps that are kept.
+    if (ram_ != nullptr && ram_->complement_ready()) {
+        struct Staged { int32_t layer, in, out; int64_t q; };
+        std::vector<Staged> staged;
+        std::vector<Swap> kept;
+        kept.reserve(swaps.size());
+        for (const Swap& s : swaps) {
+            if (!ram_->has_resident(s.layer, s.in) || ram_->has_resident(s.layer, s.out)) { kept.push_back(s); continue; }
+            const int64_t q = q_base_ + (int64_t) staged.size();
+            if (q >= ram_->exchange_capacity()) continue;
+            const int32_t slot = res_[(size_t) (s.layer * n_expert_ + s.out)];
+            uint8_t* buf = ram_->exchange_buffer(q, s.layer);
+            if (slot < 0 || buf == nullptr) continue;
+            if (!ck(cudaMemcpyAsync(buf, cache_.device_slot(slot), (size_t) lay.blob_bytes(s.layer), cudaMemcpyDeviceToHost,
+                                    refill_), "evict to RAM", err))
+                return false;
+            staged.push_back({s.layer, s.in, s.out, q});
+            kept.push_back(s);
+        }
+        if (!staged.empty()) {
+            if (!ck(cudaStreamSynchronize(refill_), "evict to RAM", err)) return false;
+            for (const Staged& x : staged)
+                if (!ram_->stage_exchange(x.layer, x.in, x.out, x.q)) {
+                    err = "peer experts: cannot stage the RAM exchange of layer " + std::to_string(x.layer);
+                    return false;
+                }
+        }
+        swaps.swap(kept);
+    }
     int32_t issued_layer = -1;   // the layer whose copies are on the stream and not yet ticked
     auto tick = [&](int32_t layer) -> bool {
         if ((h_gate_ != nullptr
@@ -730,16 +762,25 @@ void PeerExperts::flip_pending() {
     upload_device_table();   // (STRATA_ADAPT_OVERLAP: the host table flips now; the device table must follow, not wait for apply_pending)
 }
 
-void PeerExperts::apply_pending(bool wait) {
-    if (pending_.empty()) return;
+bool PeerExperts::apply_pending(bool wait) {
+    if (pending_.empty()) return true;
     {
         On on(device_);
         if (wait) cudaEventSynchronize(refill_ev_);
-        else if (cudaEventQuery(refill_ev_) != cudaSuccess) return;
+        else if (cudaEventQuery(refill_ev_) != cudaSuccess) return false;
     }
     for (const auto& [i, slot] : pending_) res_[(size_t) i] = slot;
     upload_device_table();
     pending_.clear();
+    return true;
+}
+
+std::vector<std::pair<int32_t, int32_t>> PeerExperts::pairs() const {
+    std::vector<std::pair<int32_t, int32_t>> out;
+    out.reserve((size_t) resident_);
+    for (size_t i = 0; i < res_.size(); ++i)
+        if (res_[i] >= 0) out.emplace_back((int32_t) (i / (size_t) n_expert_), (int32_t) (i % (size_t) n_expert_));
+    return out;
 }
 
 }  // namespace strata::core

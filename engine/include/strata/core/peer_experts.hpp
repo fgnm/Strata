@@ -63,6 +63,16 @@ public:
 
     /// Whether the peer holds (layer, expert) right now.
     bool has(int64_t layer, int64_t expert) const { return res_[(size_t) (layer * n_expert_ + expert)] >= 0; }
+    /// The (layer, expert) pairs the peer holds now (custom, STRATA_PEER_DEDUP: left out of the resident RAM copy).
+    std::vector<std::pair<int32_t, int32_t>> pairs() const;
+
+    /// custom, STRATA_PEER_DEDUP: the resident RAM copy holds only what neither GPU holds, so a swap's evicted expert is
+    /// copied back into RAM in the swapped-in one's place (as resident_stage_swaps does for the primary), with the
+    /// exchange buffers from `q_base` on (the primary's swaps use the ones below).  Null: no exchange.
+    void set_resident(FileExpertSource* ram, int64_t q_base) { ram_ = ram; q_base_ = q_base; }
+    bool exchanges_ram() const { return ram_ != nullptr; }
+    /// The first exchange buffer of the peer's swaps (the primary's stop below it); 0 without set_resident.
+    int64_t exchange_q_base() const { return q_base_; }
 
     /// The device address of (layer, expert)'s blob on the peer, or null when it is not resident.
     const uint8_t* slot_ptr(int64_t layer, int64_t expert) {
@@ -84,7 +94,8 @@ public:
     /// or -1) nor the peer holds into the peer's least-used slots.  Copies run on the peer's refill stream; a
     /// swapped-in expert becomes resident at `apply_pending`.  Call only between verify windows.
     bool adapt(const float* usage, const int32_t* res0, int max_swaps, std::string& err);
-    void apply_pending(bool wait);
+    /// Admits the swaps whose copies have landed; true when none is left in flight (custom: the result, for STRATA_PEER_DEDUP).
+    bool apply_pending(bool wait);
     /// STRATA_ADAPT_OVERLAP=1 with a peer: adapt() then issues its copies in layer order and raises `*landed` to each
     /// layer as that layer's copies land (host functions on the refill stream), marking `(*has)[layer]` and `*last`
     /// first; the verify window holds such a layer's plan back until then (AdaptGate).  Call once after open().
@@ -124,6 +135,8 @@ private:
     int64_t n_layers_ = 0, n_expert_ = 0;
     ExpertCache cache_;
     ExpertSource* src_ = nullptr;
+    FileExpertSource* ram_ = nullptr;                 ///< custom, STRATA_PEER_DEDUP: the resident RAM copy to exchange with
+    int64_t q_base_ = 0;
     std::vector<int32_t> res_;                        ///< [n_layers * n_expert] -> peer slot or -1
     std::vector<std::pair<int32_t, int32_t>> pending_;   ///< (residency index, slot) once the copies land
     struct Tick { std::atomic<int32_t>* counter; int32_t layer; };

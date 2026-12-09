@@ -818,6 +818,10 @@ public:
     /// The budget passed to `pin_cache_complement` is the automatic RAM copy's (the engine chose it because the expert
     /// arena did not fit), not --resident-budget-gib: the line printed when it is cut names no flag.  Set BEFORE it.
     void budget_is_automatic(bool automatic) { budget_automatic_ = automatic; }
+    /// custom, STRATA_PEER_DEDUP: `additional_gpu_pairs` are a --peer-device card's (it lends nothing to the prompt path), so
+    /// the single lend region stays on beside them; and the exchange buffers are portable, because the peer copies its
+    /// evicted experts into them.  Set before `pin_cache_complement` and `reserve_exchanges`.
+    void set_peer_dedup(bool on) { peer_dedup_ = on; }
     void close();
 
     bool mapped() const { return base_ != nullptr; }
@@ -1301,6 +1305,7 @@ private:
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
     std::vector<std::vector<std::pair<int32_t, int32_t>>> stage_lend_regions_;  ///< a split: each stage's lend region
+    bool peer_dedup_ = false;                  ///< set_peer_dedup (custom, STRATA_PEER_DEDUP)
     bool budget_automatic_ = false;           ///< budget_is_automatic
     std::vector<const uint8_t*> override_;   ///< staged exchanges: an evicted expert read from its exchange buffer
     struct Exchange { size_t in, out; int64_t q; uint64_t bytes; };
