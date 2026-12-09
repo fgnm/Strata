@@ -15,6 +15,8 @@
 #              --build-arg CUDA_ARCHITECTURES="60;61;70;75;80;86;89" .   # GTX 10 / P100 / V100 (driver 575+): the picture reader is built
 #              for the same architectures as the engine (checked on a Tesla P40 sm_61, a Tesla P100 sm_60 and a Tesla V100 sm_70);
 #              --build-arg BUILD_VISION=0 leaves it out
+#   custom: the Qwen4-35B-A3B engine (shape q4_lite) is built by default; --build-arg BUILD_QWEN4=0 leaves it out,
+#              --build-arg BUILD_QWEN4_STRATA=1 adds strata-q4-lite for the .strata builds
 #   docker run --rm --gpus all -p 127.0.0.1:8080:8080 --ulimit memlock=-1 --shm-size 2g --stop-timeout 120 \
 #              -v strata-data:/data -e MODEL=IQ3_XXS -e API_KEY=change-me-please-123 strata:src
 #
@@ -40,6 +42,11 @@ ARG CUDA_ARCHITECTURES="75;80;86;89;120"
 ARG BUILD_VISION=1
 ARG BUILD_HY4=1
 ARG BUILD_INKLING=1
+# Qwen4-35B-A3B (custom, not upstream): BUILD_QWEN4=1 builds the GGUF engine `strata` for the q4_lite geometry (Unsloth UD-* and
+# ISTA-DASLab GSQ-RCO-* files) as the shape component q4_lite, the way tools/packaging/build_cuda_linux.sh does with SHAPE=q4_lite.
+# BUILD_QWEN4_STRATA=1 adds its second program, strata-q4-lite (the single-card host of the .strata builds Compact / Balanced / Ultra).
+ARG BUILD_QWEN4=1
+ARG BUILD_QWEN4_STRATA=0
 # Ling-3.2-Air (strata-ling32): off until it is released; it is built for the architectures of CUDA_ARCHITECTURES that are 75 or newer (Turing runs the SIMT kernels; the tensor-core paths are sm_80+)
 ARG BUILD_LING32=0
 ARG ENGINE_VERSION=
@@ -55,6 +62,7 @@ RUN set -e; \
     /venv/bin/cmake -G Ninja -S engine -B build -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
         -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_BUILD_HY4=$hy4 -DSTRATA_BUILD_INKLING=$ink -DSTRATA_BUILD_LING32=$ling -DLING32_CUDA=$ling "-DLING32_CUDA_ARCH=${lingarch:-86}" \
         -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
+        -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
         "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
     . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build); \
     [ "$BUILD_HY4" = "1" ] && targets="$targets strata-hy4" || true; \
@@ -65,6 +73,26 @@ RUN set -e; \
       /venv/bin/cmake -G Ninja -S terminal/tools/vision -B build-vision -DCMAKE_BUILD_TYPE=Release \
           -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
       /venv/bin/cmake --build build-vision --target strata-vision -j "$(nproc)"; \
+    fi
+# Qwen4-35B-A3B (custom): the q4_lite engine in its own build tree, with the release script's configure line for a shape
+# (no RUNPATH of this machine: the libraries are found beside the program)
+RUN set -e; \
+    if [ "$BUILD_QWEN4" = "1" ]; then \
+      real=""; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do real="$real;${a}-real"; done; real=${real#;}; \
+      last=$(echo "$CUDA_ARCHITECTURES" | tr ';,' '  ' | awk '{print $NF}'); \
+      sm60=OFF; for a in $(echo "$CUDA_ARCHITECTURES" | tr ';,' '  '); do if [ "$a" -lt 75 ]; then sm60=ON; fi; done; \
+      /venv/bin/cmake -G Ninja -S engine -B build-q4lite -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
+          -DSTRATA_EXPERIMENTAL_SM60=$sm60 -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON -DSTRATA_BUILD_HY4_FLASH=ON \
+          -DSTRATA_GEOMETRY=q4_lite -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
+          "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual"; \
+      . tools/packaging/engine_targets.sh; targets=$(engine_targets /venv/bin/cmake build-q4lite); \
+      /venv/bin/cmake --build build-q4lite --target $targets -j "$(nproc)"; \
+      if [ "$BUILD_QWEN4_STRATA" = "1" ]; then \
+        /venv/bin/cmake -G Ninja -S engine/src/q4lite -B build-q4lite-strata -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$CUDA_ARCHITECTURES" \
+            -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 \
+            -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'; \
+        /venv/bin/cmake --build build-q4lite-strata --target strata-q4-lite -j "$(nproc)"; \
+      fi; \
     fi
 RUN set -e; \
     mkdir -p /stage /engine /shapes; \
@@ -116,6 +144,24 @@ RUN set -e; \
       ling_archs=""; for a in $(echo "$lingarch" | tr ';,' '  '); do a=${a%-real}; a=${a%-virtual}; ling_archs="$ling_archs --arch sm_$a"; done; \
       python3 tools/packaging/package_engine.py --src /stage-ling32 --backend cuda --shape ling32 --entrypoint strata-ling32 --version "$ver" --out /shapes/ling32/engine $ling_archs \
           --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include 'licenses/*'; \
+    fi; \
+    if [ "$BUILD_QWEN4" = "1" ]; then \
+      [ -f build-q4lite/strata ] || { echo "BUILD_QWEN4=1 but the q4_lite strata was not built"; exit 1; }; \
+      mkdir -p /stage-q4lite /shapes/q4_lite/engine; \
+      cp build-q4lite/strata /stage-q4lite/strata; \
+      [ -f build-vision/bin/strata-vision ] && cp build-vision/bin/strata-vision /stage-q4lite/ || true; \
+      cp /stage/BUILD.json /stage-q4lite/BUILD.json; \
+      python3 tools/packaging/collect_libs.py --binary build-q4lite/strata --search /usr/local/cuda/lib64 --out /stage-q4lite --also 'libcublasLt.so*'; \
+      q4extra=""; \
+      if [ "$BUILD_QWEN4_STRATA" = "1" ]; then \
+        [ -f build-q4lite-strata/strata-q4-lite ] || { echo "BUILD_QWEN4_STRATA=1 but strata-q4-lite was not built"; exit 1; }; \
+        cp build-q4lite-strata/strata-q4-lite /stage-q4lite/strata-q4-lite; \
+        python3 tools/packaging/collect_libs.py --binary build-q4lite-strata/strata-q4-lite --search /usr/local/cuda/lib64 --out /stage-q4lite; \
+        q4extra="--include strata-q4-lite"; \
+      fi; \
+      python3 tools/packaging/package_engine.py --src /stage-q4lite --backend cuda --shape q4_lite --version "$ver" --out /shapes/q4_lite/engine $archs --arch "compute_$last" \
+          --min-driver nvidia=$mindriver --variant cuda$cudamajor --platform linux-x86_64 --build-id "docker-source-${ver}-cuda${cudafull}" --include SYSTEM-LIBS.txt \
+          --include strata-vision --include 'licenses/*' $q4extra; \
     fi; \
     for d in /engine/*/ /shapes/*/engine/*/; do \
       [ -d "$d" ] || continue; \
