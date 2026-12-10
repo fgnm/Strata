@@ -50194,6 +50194,48 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PEER_DEDUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 12912,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 14026,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SECOND_GPU.md:121",
+    "docs/SECOND_GPU.md:124"
+   ],
+   "first_commit": "52e0e6e95d",
+   "first_date": "2026-12-09",
+   "since": null,
+   "last_commit": "52e0e6e95d",
+   "last_date": "2026-12-09",
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in (custom fork): with a second card that holds experts (--peer-device) and the resident RAM mode, the peer's experts are left out of the RAM copy and the exchange buffers are shared (primary first, then peer), so a pair without P2P fits the RAM. See docs/SECOND_GPU.md.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PEER_DIRECT",
    "backends": [
     "cuda-hip"
