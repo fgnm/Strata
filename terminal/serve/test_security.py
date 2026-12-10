@@ -261,7 +261,7 @@ class OverHttp(unittest.TestCase):
 
     def test_cross_site_page_is_refused(self):
         self.start()
-        for path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens"):
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/tokenize"):
             for ctype in ("text/plain", "application/json"):
                 code, body, log = self.req("POST", path, self.chat_body(),
                                            {"Content-Type": ctype, "Origin": "http://evil.example.com"})
@@ -293,6 +293,10 @@ class OverHttp(unittest.TestCase):
         headers = {"Content-Type": "text/plain", "Origin": "http://evil.example.com"}
         self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(), headers)[0], 401)
         self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
+                                  {**headers, "Authorization": "Bearer s3cret"})[0], 200)
+        # (custom) /tokenize too: the key, or nothing
+        self.assertEqual(self.req("POST", "/tokenize", {"content": "x"}, headers)[0], 401)
+        self.assertEqual(self.req("POST", "/tokenize", {"content": "x"},
                                   {**headers, "Authorization": "Bearer s3cret"})[0], 200)
 
     def test_terminal_telemetry_requires_the_existing_key(self):

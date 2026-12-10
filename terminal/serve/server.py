@@ -3879,6 +3879,42 @@ def chat_template_path(cfg: dict, tpath: Path) -> Path:
     return tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"
 
 
+def token_piece(tok, i: int):
+    """One token's text for /tokenize's with_pieces, as llama.cpp gives it: a string when its bytes are whole UTF-8, else
+    the list of its bytes (a character split across tokens).  A tokenizer without token_bytes (the tests' byte one) has
+    its bytes back through decode."""
+    raw = tok.token_bytes(i) if hasattr(tok, "token_bytes") else \
+        tok.decode([i], errors="surrogateescape").encode("utf-8", "surrogateescape")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return list(raw)
+
+
+def tokenize_reply(tok, req: dict) -> dict:
+    """POST /tokenize (custom), llama.cpp's request and reply: {"content": TEXT} -> {"tokens": [id, ...]}, the model's
+    tokenizer on the text alone (no chat template; the model does not run).  "parse_special" (default true, as
+    llama.cpp's): a control token's text such as <|im_end|> is that token; false keeps it text (<think> and the other
+    user-defined tokens are matched either way, as in llama.cpp).  "with_pieces" (default false): [{"id", "piece"}, ...].
+    "add_special" is accepted and adds nothing: Strata starts no prompt with a BOS token (the template writes every
+    special one), which is also what llama.cpp does for Qwen's GGUFs (add_bos false)."""
+    content = req.get("content")
+    if not isinstance(content, str):
+        raise ValueError("content: the text to tokenize, a string")
+    flags = {}
+    for name, default in (("add_special", False), ("parse_special", True), ("with_pieces", False)):
+        value = req.get(name)
+        if value is None:
+            value = default
+        if not isinstance(value, bool):
+            raise ValueError(f"{name}: true or false")
+        flags[name] = value
+    ids = tok.encode(content, parse_special=flags["parse_special"])
+    if not flags["with_pieces"]:
+        return {"tokens": ids}
+    return {"tokens": [{"id": i, "piece": token_piece(tok, i)} for i in ids]}
+
+
 def effort_end_args(cfg: dict, exe: str, tok) -> list[str] | None:
     """#458 (opt-in): the engine arguments for "effort_position": "end" - the id of "system" as --tail-role-token, so
     the engine checkpoints in front of the trailing effort turn - or None when the config leaves it at the top (the
@@ -8398,7 +8434,7 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
-            if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
+            if (path.startswith("/v1/") or path in ("/completion", "/tokenize")) and self._foreign_page():
                 return
             if path == "/settings":
                 self._settings()
@@ -8534,6 +8570,8 @@ def make_handler(svc: Service):
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":
                     self._count_tokens(req)
+                elif path == "/tokenize":                   # custom: llama.cpp's, the tokenizer alone
+                    self._json(200, tokenize_reply(svc.tok, req))
                 elif path == "/v1/images/generations":
                     self._images(req)
                 else:

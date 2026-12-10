@@ -137,6 +137,34 @@ class MaxTokens(unittest.TestCase):
         self.assertEqual(s2, 200)
         self.assertEqual(b["input_tokens"], n_in)
 
+    def test_tokenize_is_llama_cpp_s(self):
+        # (custom) POST /tokenize: the tokenizer on the text alone, no template, in llama.cpp's request and reply
+        tok = ByteTokenizer()
+        s, b = self.post("/tokenize", {"content": "hi <|im_end|>"})
+        self.assertEqual(s, 200)
+        self.assertEqual(b, {"tokens": tok.encode("hi <|im_end|>", parse_special=True)})
+        self.assertEqual(b["tokens"][-1], 257)                        # parse_special is true unless asked otherwise
+        s, b = self.post("/tokenize", {"content": "<|im_end|>", "parse_special": False})
+        self.assertEqual((s, b["tokens"]), (200, list(b"<|im_end|>")))
+        s, b = self.post("/tokenize", {"content": "a<|im_end|>", "with_pieces": True})
+        self.assertEqual(b["tokens"], [{"id": 97, "piece": "a"}, {"id": 257, "piece": "<|im_end|>"}])
+        s, b = self.post("/tokenize", {"content": "è", "with_pieces": True})   # one character, two byte tokens
+        self.assertEqual(b["tokens"], [{"id": 0xC3, "piece": [0xC3]}, {"id": 0xA8, "piece": [0xA8]}])
+        s, b = self.post("/tokenize", {"content": "", "add_special": True, "with_pieces": None})
+        self.assertEqual((s, b), (200, {"tokens": []}))               # no BOS: Strata's prompts start with none
+        for bad in ({}, {"content": 5}, {"content": "x", "with_pieces": "yes"}, {"content": "x", "add_special": 1}):
+            s, b = self.post("/tokenize", bad)
+            self.assertEqual(s, 400, bad)
+            self.assertEqual(b["error"]["type"], "invalid_request_error")
+
+    def test_tokenize_pieces_are_the_tokenizers_bytes(self):
+        # a tokenizer with token_bytes (strata_tokenizer's) gives each piece from its own bytes, not from a decode
+        from serve.server import tokenize_reply
+        tok = SimpleNamespace(encode=lambda text, parse_special: [7, 8, 9],
+                              token_bytes=lambda i: {7: b"ok", 8: "è".encode()[:1], 9: "è".encode()[1:]}[i])
+        self.assertEqual(tokenize_reply(tok, {"content": "okè", "with_pieces": True}),
+                         {"tokens": [{"id": 7, "piece": "ok"}, {"id": 8, "piece": [0xC3]}, {"id": 9, "piece": [0xA8]}]})
+
     def test_request_line_parses_the_engine_summary(self):
         line = ("strata serve: prompt 1200 tokens = 1000 reused + 200 read in 50 ms (4000.0 tok/s), 30 generated in "
                 "300 ms (100.0 tok/s), drafts accepted 20 of 28, 2 checkpoints")

@@ -482,6 +482,8 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | OpenAI Responses (stream and non-stream, tools; stateless, [below](#the-responses-api-and-codex-cli)) | `POST /v1/responses` |
 | Model list and health | `GET /v1/models`, `GET /v1/models/{id}`, `GET /models`, `GET /health` |
 | Model properties | `GET /props` (also accepts `?model=<loaded-model-id>`) |
+| Count a whole request's prompt, template included (Anthropic's) | `POST /v1/messages/count_tokens` |
+| Tokenize a text alone, no template (llama.cpp's; custom in this fork, [below](#tokenize-custom)) | `POST /tokenize` |
 | What the model is doing now | `GET /status`, `GET /slots` (busy or idle, with `n_prompt_tokens`; one entry per slot with `--batch`) |
 | Save or restore the conversation to a file | `POST /slots/0?action=save\|restore` ([session files](#session-files-disk)) |
 | Everything the Monitor tab shows | `GET /metrics` (JSON) |
@@ -515,6 +517,26 @@ print(r.choices[0].message.content)
   feature is `false`. `supports_tools`, `supports_tool_calls`, `supports_parallel_tool_calls`, `supports_system_role` and
   `supports_preserve_reasoning` are hints for clients, not a promise that the model follows a request. Zed's llama.cpp provider
   reads this object to offer tools.
+
+### Tokenize (custom)
+
+`POST /tokenize` is llama.cpp's endpoint, added in this fork. It runs the model's tokenizer on a text alone, without the
+chat template. The model does not run, so the request does not wait for a slot. Use it to measure or cut texts, for
+example the chunks of a RAG index. The count of a whole request, template included, is `POST /v1/messages/count_tokens`.
+
+```sh
+curl -s http://127.0.0.1:8080/tokenize -H 'content-type: application/json' -d '{"content": "Hello!"}'
+# {"tokens": [...]}: the ids; the count is their number
+```
+
+- `content`: the text, a string.
+- `parse_special` (default `true`, as in llama.cpp): the text of a control token such as `<|im_end|>` becomes that token.
+  With `false` it stays text. `<think>` and the other user-defined tokens are matched either way, as in llama.cpp.
+- `with_pieces` (default `false`): each token as `{"id": …, "piece": …}`. The piece is a string, or the list of its bytes
+  when they are not whole UTF-8 (a character split across tokens).
+- `add_special` is accepted and adds nothing: Strata starts no prompt with a BOS token. llama.cpp adds none for Qwen either.
+
+It takes the API key as `/v1` does. Without a key, a web page of another site is refused, as on `/v1`.
 
 ### Thinking levels: none, low, medium, high
 
